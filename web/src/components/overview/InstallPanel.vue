@@ -37,6 +37,9 @@ const percent = computed(() => {
 /* ---------- 位置配置 ---------- */
 
 const server = computed(() => system.server);
+// 后端在没有探测到安装时会把 candidates 序列化成 null，
+// 直接读 .length 会在渲染时抛 TypeError，让整个服务器文件卡片变成空白
+const candidates = computed(() => server.value?.candidates || []);
 const locked = computed(() => !!server.value?.locked || system.installing);
 
 const draftDir = ref('');
@@ -213,10 +216,10 @@ function update() {
       64 位可突破 32 位进程约 2GB 的内存上限，模组较多时更稳。
     </p>
 
-    <template v-if="server.candidates.length">
+    <template v-if="candidates.length">
       <p class="field-tip" style="margin-top: 14px">自动探测到的安装：</p>
       <div class="candidate-list">
-        <div v-for="c in server.candidates" :key="c.root" class="candidate">
+        <div v-for="c in candidates" :key="c.root" class="candidate">
           <span class="mono">{{ c.root }}</span>
           <UiPill tone="muted">{{ c.source }}</UiPill>
           <button
