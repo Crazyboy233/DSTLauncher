@@ -156,11 +156,10 @@ function updateOne() {
         <button
           v-if="mod.installed"
           class="btn btn-sm"
-          :disabled="frozen && !expanded"
-          :title="frozen ? '服务器运行中，配置已冻结' : ''"
+          :title="frozen ? '服务器运行中，仅可只读查看当前配置' : ''"
           @click="expanded = !expanded"
         >
-          {{ expanded ? '收起' : '配置' }}
+          {{ expanded ? '收起' : (frozen ? '查看配置' : '配置') }}
         </button>
         <button class="btn btn-sm btn-danger" :disabled="frozen" @click="remove">删除</button>
       </span>

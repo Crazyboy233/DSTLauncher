@@ -337,8 +337,8 @@ watch(() => rooms.current, () => {
       <div v-if="frozen" class="notice" style="margin-bottom: 14px">
         <Icon name="info" size="16" />
         <span>
-          服务器运行中，模组修改已冻结。请先在「总览」页
-          <strong>关闭服务器</strong>后再启用/禁用模组、修改配置或更新模组。
+          服务器运行中，模组修改已冻结。可点模组的<strong>「查看配置」</strong>只读查看当前启动配置；
+          请先在「总览」页 <strong>关闭服务器</strong>后再启用/禁用模组、修改配置或更新模组。
         </span>
       </div>
       <template v-else>

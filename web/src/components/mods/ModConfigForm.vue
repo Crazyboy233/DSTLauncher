@@ -37,6 +37,13 @@ function fieldType(option) {
  */
 function normalize(option, raw) {
   const type = fieldType(option);
+  if (type === 'select') {
+    // options 里保留的是 Lua 原始类型（数字/布尔/字符串），必须返回对应
+    // 候选项本身而不是字符串，否则保存时会把 0 / false 写成 "0" / "false"
+    const s = raw == null ? '' : String(raw);
+    const match = (option.options || []).find(op => String(op) === s);
+    return match !== undefined ? match : s;
+  }
   if (type === 'boolean') {
     if (typeof raw === 'string') return raw.toLowerCase() === 'true';
     return !!raw;
@@ -78,7 +85,8 @@ async function save() {
       const raw = values[o.name];
       // 后端按 JSON 字面量解析 value 参数，数字/布尔要原样传
       let value;
-      if (type === 'number') value = JSON.stringify(Number(raw) || 0);
+      if (type === 'select') value = JSON.stringify(raw == null ? '' : raw);
+      else if (type === 'number') value = JSON.stringify(Number(raw) || 0);
       else if (type === 'boolean') value = raw === true || raw === 'true' ? 'true' : 'false';
       else value = JSON.stringify(raw == null ? '' : String(raw));
 
@@ -101,7 +109,9 @@ async function save() {
   <p v-else-if="!hasOptions" class="field-tip">该模组没有可配置项。</p>
 
   <template v-else>
-    <p class="field-tip" style="margin-bottom: 10px">修改后需重启服务器生效</p>
+    <p class="field-tip" style="margin-bottom: 10px">
+      {{ disabled ? '服务器运行中，以下为当前启动配置（只读）；修改需先关闭服务器' : '修改后需重启服务器生效' }}
+    </p>
 
     <div v-for="o in schema" :key="o.name" class="opt">
       <label :for="`opt_${mod.id}_${o.name}`">{{ o.label || o.name }}</label>
@@ -113,7 +123,7 @@ async function save() {
         class="select"
         :disabled="disabled"
       >
-        <option v-for="op in o.options" :key="op" :value="op">{{ op }}</option>
+        <option v-for="op in o.options" :key="String(op)" :value="op">{{ op }}</option>
       </select>
 
       <select
@@ -150,8 +160,8 @@ async function save() {
       <div v-if="o.description" class="opt-desc">{{ o.description }}</div>
     </div>
 
-    <div style="margin-top: 12px">
-      <button class="btn btn-sm btn-primary" :disabled="saving || disabled" @click="save">
+    <div v-if="!disabled" style="margin-top: 12px">
+      <button class="btn btn-sm btn-primary" :disabled="saving" @click="save">
         {{ saving ? '保存中…' : '保存配置' }}
       </button>
     </div>

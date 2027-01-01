@@ -116,31 +116,18 @@ func ParseOverrides(content string) *Overrides {
 }
 
 // matchBrace 返回与 s[open] 处 '{' 配对的 '}' 下标，找不到返回 -1。
-// 会跳过字符串字面量，因此 "}" 之类的转义内容不会干扰配对。
+// 会跳过字符串字面量与注释，因此 "}" 之类的内容不会干扰配对。
 func matchBrace(s string, open int) int {
 	if open < 0 || open >= len(s) || s[open] != '{' {
 		return -1
 	}
 	depth := 0
-	inStr := false
-	var quote byte
-
 	for i := open; i < len(s); i++ {
-		c := s[i]
-		if inStr {
-			if c == '\\' {
-				i++
-				continue
-			}
-			if c == quote {
-				inStr = false
-			}
+		if next, ok := skipLuaTrivia(s, i); ok {
+			i = next - 1
 			continue
 		}
-		switch c {
-		case '"', '\'':
-			inStr = true
-			quote = c
+		switch s[i] {
 		case '{':
 			depth++
 		case '}':
@@ -236,26 +223,76 @@ func parseLuaValue(s string) interface{} {
 }
 
 // unescapeLuaString 还原字符串字面量中的转义序列。
+// 除了常见的 \n \t，还必须支持 Lua 的十进制字节转义 \ddd
+// （如 "\231\129\181\231\149\140" 就是 UTF-8 的「灵界」）：
+// 不少中文 mod 用它把名字/配置项字符串整体编码，不还原会显示成一串数字。
 func unescapeLuaString(s string) string {
 	var sb strings.Builder
 	for i := 0; i < len(s); i++ {
-		if s[i] == '\\' && i+1 < len(s) {
-			i++
-			switch s[i] {
-			case 'n':
-				sb.WriteByte('\n')
-			case 't':
-				sb.WriteByte('\t')
-			case 'r':
-				sb.WriteByte('\r')
-			default:
-				sb.WriteByte(s[i])
-			}
+		if s[i] != '\\' || i+1 >= len(s) {
+			sb.WriteByte(s[i])
 			continue
 		}
-		sb.WriteByte(s[i])
+		i++
+		switch c := s[i]; c {
+		case 'n':
+			sb.WriteByte('\n')
+		case 't':
+			sb.WriteByte('\t')
+		case 'r':
+			sb.WriteByte('\r')
+		case 'a':
+			sb.WriteByte('\a')
+		case 'b':
+			sb.WriteByte('\b')
+		case 'f':
+			sb.WriteByte('\f')
+		case 'v':
+			sb.WriteByte('\v')
+		case '\\', '"', '\'':
+			sb.WriteByte(c)
+		case 'x':
+			// \xXX：最多两位十六进制
+			end := i + 1
+			for end < len(s) && end < i+3 && isHexDigit(s[end]) {
+				end++
+			}
+			if end > i+1 {
+				if v, err := strconv.ParseUint(s[i+1:end], 16, 8); err == nil {
+					sb.WriteByte(byte(v))
+					i = end - 1
+					continue
+				}
+			}
+			sb.WriteByte('x')
+		case 'z':
+			// \z 吞掉后续空白
+			for i+1 < len(s) && (s[i+1] == ' ' || s[i+1] == '\t' || s[i+1] == '\n' || s[i+1] == '\r') {
+				i++
+			}
+		default:
+			if c >= '0' && c <= '9' {
+				// \ddd：最多三位十进制，按原始字节写入
+				end := i
+				for end < len(s) && end < i+3 && s[end] >= '0' && s[end] <= '9' {
+					end++
+				}
+				if v, err := strconv.Atoi(s[i:end]); err == nil && v <= 255 {
+					sb.WriteByte(byte(v))
+					i = end - 1
+					continue
+				}
+				sb.WriteByte(c)
+				continue
+			}
+			sb.WriteByte(c)
+		}
 	}
 	return sb.String()
+}
+
+func isHexDigit(c byte) bool {
+	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
 }
 
 // formatLuaValue 将 Go 值渲染为 Lua 字面量。
@@ -815,9 +852,10 @@ func (m *Manager) ModInfo(id string) (name, desc string) {
 
 // extractModInfoName 从 modinfo.lua 文本中提取模组名，解析不出返回空串。
 func extractModInfoName(text string) string {
+	locals := resolveLocalTables(text)
 	// configuration_options 里每个配置项都有 name 字段，
 	// 必须把整个块摘掉，否则会抓到配置项的名字
-	if a, b := braceBlockRange(text, "configuration_options"); a >= 0 && b > a {
+	if a, b := findFieldBlock(text, "configuration_options"); a >= 0 && b > a {
 		text = text[:a] + text[b+1:]
 	}
 
@@ -834,8 +872,96 @@ func extractModInfoName(text string) string {
 		if name := modInfoValue(mm[1]); name != "" {
 			return name
 		}
+		// 名字引用本地翻译表变量：name = text.MOD_NAME
+		if name := resolveTableField(mm[1], locals); name != "" {
+			return name
+		}
 	}
-	return ""
+
+	// 兜底：压缩成一行的 modinfo 可能把名字写在表字段里，
+	// 例如 local N=K and{name="灵界人物·萧火火",...}or{...}
+	// 再通过 name,description,author=N.name,... 赋给全局变量，
+	// 行首没有 name = 的写法，逐行匹配抓不到。
+	return findNameFieldInTable(text)
+}
+
+// findNameFieldInTable 在代码中（跳过字符串与注释）查找 name = 赋值，
+// 返回第一个能解析出名字的值。configuration_options 块已在上层摘除。
+func findNameFieldInTable(text string) string {
+	pos := 0
+	for {
+		idx := findWordOutside(text, "name", pos)
+		if idx < 0 {
+			return ""
+		}
+		pos = idx + len("name")
+		j := pos
+		for j < len(text) && (text[j] == ' ' || text[j] == '\t') {
+			j++
+		}
+		if j >= len(text) || text[j] != '=' || (j+1 < len(text) && text[j+1] == '=') {
+			continue
+		}
+		expr := takeLuaExprPrefix(text[j+1:])
+		if name := modInfoValue(expr); name != "" {
+			return name
+		}
+	}
+}
+
+// takeLuaExprPrefix 从表达式开头截取一个完整的值表达式，
+// 避免把同一行后续的 description 等字段一起吞进来。
+func takeLuaExprPrefix(s string) string {
+	s = strings.TrimLeft(s, " \t")
+	if s == "" {
+		return ""
+	}
+	if s[0] == '"' || s[0] == '\'' {
+		quote := s[0]
+		for i := 1; i < len(s); i++ {
+			if s[i] == '\\' {
+				i++
+				continue
+			}
+			if s[i] == quote {
+				return s[:i+1]
+			}
+		}
+		return s
+	}
+	depth := 0
+	inStr := false
+	var quote byte
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if inStr {
+			if c == '\\' {
+				i++
+				continue
+			}
+			if c == quote {
+				inStr = false
+			}
+			continue
+		}
+		switch c {
+		case '"', '\'':
+			inStr = true
+			quote = c
+		case '(', '{', '[':
+			depth++
+		case ')', '}', ']':
+			if depth == 0 {
+				return strings.TrimSpace(s[:i])
+			}
+			depth--
+		case ',', ';', '\n':
+			if depth == 0 {
+				return strings.TrimSpace(s[:i])
+			}
+		}
+	}
+	return strings.TrimSpace(s)
 }
 
 // modInfoValue 解析 name 赋值的右侧内容。
@@ -936,14 +1062,14 @@ func luaStringsIn(s string) []string {
 // ConfigSchema 解析 modinfo.lua 中的 configuration_options 定义。
 // 这是 mod 作者声明的可配置项清单，用于在 Web 面板上自动渲染表单。
 type ConfigOption struct {
-	Name        string   `json:"name"`
-	Label       string   `json:"label"`
-	Type        string   `json:"type"` // string / number / boolean / select
-	Default     string   `json:"default"`
-	Options     []string `json:"options,omitempty"` // type=select 时的候选值
-	Description string   `json:"description"`
-	Min         string   `json:"min,omitempty"`
-	Max         string   `json:"max,omitempty"`
+	Name        string        `json:"name"`
+	Label       string        `json:"label"`
+	Type        string        `json:"type"` // string / number / boolean / select
+	Default     string        `json:"default"`
+	Options     []interface{} `json:"options,omitempty"` // type=select 时的候选值（保留原始字面量类型）
+	Description string        `json:"description"`
+	Min         string        `json:"min,omitempty"`
+	Max         string        `json:"max,omitempty"`
 }
 
 type configOptionBlock struct {
@@ -951,7 +1077,7 @@ type configOptionBlock struct {
 	Label       string
 	Type        string
 	Default     string
-	Options     []string
+	Options     []interface{}
 	Description string
 	Min         string
 	Max         string
@@ -968,79 +1094,120 @@ func (m *Manager) ConfigSchema(id string) ([]ConfigOption, error) {
 		return nil, fmt.Errorf("读取 modinfo 失败: %w", err)
 	}
 
-	// 截取 configuration_options = { ... } 块，用括号配对定位结束位置
+	// 截取 configuration_options = { ... } 块，用括号配对定位结束位置。
+	// 赋值右边可能是 `L and { ... }` 这类表达式，不能要求 `= {` 紧邻。
 	text := string(data)
-	idx := strings.Index(text, "configuration_options")
-	if idx < 0 {
-		return nil, nil // 该模组无配置项
-	}
-	start := strings.Index(text[idx:], "{")
+	start, end := findFieldBlock(text, "configuration_options")
 	if start < 0 {
-		return nil, nil
-	}
-	start += idx
-
-	depth := 0
-	end := -1
-	for i := start; i < len(text); i++ {
-		switch text[i] {
-		case '{':
-			depth++
-		case '}':
-			depth--
-			if depth == 0 {
-				end = i
-			}
-		}
-		if end > 0 {
-			break
-		}
+		return nil, nil // 该模组无配置项
 	}
 	if end < 0 {
 		return nil, fmt.Errorf("configuration_options 块未闭合，modinfo.lua 可能损坏")
 	}
 
 	block := text[start : end+1]
-	// 每个配置项是一个独立表，按 depth=1 的边界切分
+	locals := resolveLocalTables(text)
+	// 每个配置项是一个独立表，按 depth=1 的边界切分。
+	// 但部分 mod 会用辅助函数生成配置项（如 N("name","zh",...)），
+	// 需要结合函数定义还原成表格后再解析。
 	var out []ConfigOption
 	for _, item := range splitLuaTables(block[1 : len(block)-1]) {
-		opt := parseConfigOption(item)
-		if opt.Name != "" {
+		item = strings.TrimSpace(item)
+		if item == "" {
+			continue
+		}
+		var opt ConfigOption
+		hasOpt := false
+		if item[0] == '{' {
+			opt = parseConfigOptionWithLocals(item, locals)
+			hasOpt = opt.Name != ""
+		} else {
+			opt, hasOpt = parseHelperConfigOption(text, item)
+			if !hasOpt {
+				// 兼容 `L and { ... } or { ... }` 这类三元表达式：
+				// 取表达式里包含中文的那张表（面板按中文环境展示），
+				// 都没有中文时退回第一张表。
+				if tables := topLevelBraceBlocks(item); len(tables) > 0 {
+					var fallback ConfigOption
+					found := false
+					for _, tb := range tables {
+						cand := parseConfigOptionWithLocals(tb, locals)
+						if cand.Name == "" {
+							continue
+						}
+						if fallback.Name == "" {
+							fallback = cand
+						}
+						if containsCJK(cand.Label) || containsCJK(cand.Description) {
+							opt, hasOpt = cand, true
+							found = true
+							break
+						}
+					}
+					if !found && fallback.Name != "" {
+						opt, hasOpt = fallback, true
+					}
+				}
+			}
+		}
+		if hasOpt && opt.Name != "" {
 			out = append(out, opt)
 		}
 	}
 	return out, nil
 }
 
-// splitLuaTables 按顶层逗号切分多个 Lua 表。
+// topLevelBraceBlocks 取出表达式里互不嵌套的 {...} 表文本（含大括号）。
+func topLevelBraceBlocks(s string) []string {
+	var out []string
+	depth := 0
+	start := -1
+	for i := 0; i < len(s); i++ {
+		if next, ok := skipLuaTrivia(s, i); ok {
+			i = next - 1
+			continue
+		}
+		switch s[i] {
+		case '{':
+			if depth == 0 {
+				start = i
+			}
+			depth++
+		case '}':
+			if depth > 0 {
+				depth--
+				if depth == 0 && start >= 0 {
+					out = append(out, s[start:i+1])
+					start = -1
+				}
+			}
+		}
+	}
+	return out
+}
+
+// splitLuaTables 按顶层逗号或分号切分多个 Lua 项。
+// 需要同时跟踪大括号、小括号和方括号：函数调用参数里的逗号
+// （如 f("中文","English")）不能被当成顶层分隔符；
+// 字符串与注释里的括号、分隔符也要整段跳过。
 func splitLuaTables(s string) []string {
 	var out []string
 	depth := 0
 	start := 0
-	inStr := false
-	var quote byte
 
 	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if inStr {
-			if c == '\\' {
-				i++ // 跳过转义字符
-				continue
-			}
-			if c == quote {
-				inStr = false
-			}
+		if next, ok := skipLuaTrivia(s, i); ok {
+			i = next - 1
 			continue
 		}
-		switch c {
-		case '"', '\'':
-			inStr = true
-			quote = c
-		case '{':
+		switch s[i] {
+		case '{', '(', '[':
 			depth++
-		case '}':
-			depth--
-		case ',':
+		case '}', ')', ']':
+			if depth > 0 {
+				depth--
+			}
+		case ',', ';':
 			if depth == 0 {
 				out = append(out, s[start:i])
 				start = i + 1
@@ -1059,6 +1226,12 @@ func splitLuaTables(s string) []string {
 // （default = 3 / default = true），options 既可能是字符串数组也可能是
 // {description=..., data=...} 的表数组，因此不能只按字符串匹配。
 func parseConfigOption(s string) ConfigOption {
+	return parseConfigOptionWithLocals(s, nil)
+}
+
+// parseConfigOptionWithLocals 同 parseConfigOption，额外解析
+// label = text.XXX 这类引用 modinfo 本地翻译表的字段。
+func parseConfigOptionWithLocals(s string, locals map[string]map[string]string) ConfigOption {
 	block := configOptionBlock{}
 
 	// 先把 options 块整体摘出去。否则 options 里每个候选项的
@@ -1073,9 +1246,20 @@ func parseConfigOption(s string) ConfigOption {
 
 	// 字符串字面量，用 \b 防止 label_name 命中 name
 	str := func(field string) string {
-		re := regexp.MustCompile(`\b` + field + `\s*=\s*"([^"]*)"`)
+		re := regexp.MustCompile(`\b` + field + `\s*=\s*(?:"([^"]*)"|'([^']*)')`)
 		if m := re.FindStringSubmatch(scalar); m != nil {
-			return m[1]
+			if m[1] != "" {
+				return m[1]
+			}
+			return m[2]
+		}
+		if locals != nil {
+			vre := regexp.MustCompile(`\b` + field + `\s*=\s*([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)?)`)
+			if m := vre.FindStringSubmatch(scalar); m != nil {
+				if v := resolveTableField(m[1], locals); v != "" {
+					return v
+				}
+			}
 		}
 		return ""
 	}
@@ -1096,6 +1280,10 @@ func parseConfigOption(s string) ConfigOption {
 	block.Type = str("type")
 	block.Default = lit("default")
 	block.Description = str("description")
+	if block.Description == "" {
+		// 不少 mod 用 hover 表示配置项说明
+		block.Description = str("hover")
+	}
 	block.Min = lit("min")
 	block.Max = lit("max")
 
@@ -1150,22 +1338,50 @@ func extractBraceBlock(s, field string) string {
 //	options = {{description = "Easy", data = 1}, {description = "Hard", data = 2}}
 //
 // 配置下发需要的是 data，因此优先取 data，取不到再退回字符串数组。
-func extractOptions(body string) []string {
-	var out []string
-	dataRe := regexp.MustCompile(`\bdata\s*=\s*(?:"([^"]*)"|(-?[0-9.]+)|(true|false))`)
-	for _, m := range dataRe.FindAllStringSubmatch(body, -1) {
-		for i := 1; i <= 3; i++ {
-			if m[i] != "" {
-				out = append(out, m[i])
-				break
-			}
+// 返回值必须保留 Lua 字面量的原始类型：data = 0 要写成数字 0，
+// data = false 要写成布尔 false；若统一转成字符串写入 modoverrides.lua，
+// 模组里 `if config then` 会把字符串 "false" 判为真，取反类开关直接失效。
+func extractOptions(body string) []interface{} {
+	items := splitLuaTables(body)
+	var out []interface{}
+	hasData := false
+	for _, item := range items {
+		item = strings.TrimSpace(item)
+		if item == "" || !strings.HasPrefix(item, "{") {
+			continue
+		}
+		closeIdx := matchBrace(item, 0)
+		if closeIdx < 0 {
+			continue
+		}
+		kv := parseTopLevelKV(item[1:closeIdx])
+		if v, ok := kv["data"]; ok && v != nil {
+			out = append(out, v)
+			hasData = true
+		}
+	}
+	if hasData {
+		return out
+	}
+
+	// 普通数组写法：逐项按 Lua 字面量解析，保留数字/布尔类型
+	out = nil
+	for _, item := range items {
+		item = strings.TrimSpace(item)
+		if item == "" || strings.HasPrefix(item, "{") {
+			continue
+		}
+		if v := parseLuaValue(item); v != nil {
+			out = append(out, v)
 		}
 	}
 	if len(out) > 0 {
 		return out
 	}
-	for _, q := range regexp.MustCompile(`"([^"]*)"`).FindAllStringSubmatch(body, -1) {
-		out = append(out, q[1])
+
+	// 表数组里没写 data 时退回抽取字符串（如只写了 description）
+	for _, s := range luaStringsIn(body) {
+		out = append(out, s)
 	}
 	return out
 }

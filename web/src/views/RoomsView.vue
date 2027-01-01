@@ -7,7 +7,6 @@ import UiCard from '@/components/ui/UiCard.vue';
 import Icon from '@/components/ui/Icon.vue';
 import RoomGrid from '@/components/rooms/RoomGrid.vue';
 import RoomEditor from '@/components/rooms/RoomEditor.vue';
-import RoomAdmins from '@/components/rooms/RoomAdmins.vue';
 import SaveUploadPanel from '@/components/rooms/SaveUploadPanel.vue';
 import { useRoomsStore } from '@/stores/rooms.js';
 import { guard, toast } from '@/lib/toast.js';
@@ -117,8 +116,6 @@ async function onRemove(id) {
         @upload="openUpload"
       />
     </UiCard>
-
-    <RoomAdmins />
 
     <SaveUploadPanel
       v-if="uploader.open"

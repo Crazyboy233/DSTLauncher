@@ -16,6 +16,7 @@ import UiField from '@/components/ui/UiField.vue';
 import UiSwitch from '@/components/ui/UiSwitch.vue';
 import Icon from '@/components/ui/Icon.vue';
 import ShardEditor from '@/components/rooms/ShardEditor.vue';
+import RoomAdmins from '@/components/rooms/RoomAdmins.vue';
 import { useRoomsStore } from '@/stores/rooms.js';
 import { guard, toast } from '@/lib/toast.js';
 import { GAME_MODE_LABEL, TICK_RATE_LABEL, LANGUAGE_LABEL } from '@/lib/format.js';
@@ -267,6 +268,8 @@ async function save() {
         <UiSwitch v-model="form.offline" label="离线模式" />
       </div>
     </section>
+
+    <RoomAdmins :room-id="form.id" />
 
     <section class="form-section">
       <h3>世界（分片）</h3>

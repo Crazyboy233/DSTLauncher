@@ -3,6 +3,7 @@ package modmgr
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -119,9 +120,90 @@ func TestParseConfigOptionNestedOptions(t *testing.T) {
 	if opt.Default != "2" {
 		t.Errorf("default = %q（数字默认值应能解析）", opt.Default)
 	}
-	if len(opt.Options) != 3 || opt.Options[0] != "1" || opt.Options[2] != "3" {
-		t.Errorf("options = %v（应取 data 值）", opt.Options)
+	if len(opt.Options) != 3 || opt.Options[0] != float64(1) || opt.Options[2] != float64(3) {
+		t.Errorf("options = %v（应取 data 值并保留数字类型）", opt.Options)
 	}
+}
+
+// TestExtractOptionsPreservesTypes 覆盖下拉候选项的 Lua 字面量类型：
+// 数字/布尔不能被转成字符串，否则写回 modoverrides.lua 时会被加引号。
+func TestExtractOptionsPreservesTypes(t *testing.T) {
+	body := `
+		{description = "无消耗", data = 0},
+		{description = "开启", data = true},
+		{description = "关闭", data = false},
+		{description = "困难", data = "hard"},
+		{description = "倍率", data = 0.25},
+	`
+	got := extractOptions(body)
+	want := []interface{}{float64(0), true, false, "hard", float64(0.25)}
+	if len(got) != len(want) {
+		t.Fatalf("options = %v, 期望 %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("options[%d] = %#v, 期望 %#v", i, got[i], want[i])
+		}
+	}
+
+	strs := extractOptions(`{"Easy", "Hard"}`)
+	if len(strs) != 2 || strs[0] != "Easy" || strs[1] != "Hard" {
+		t.Errorf("字符串数组 options = %v", strs)
+	}
+}
+
+// TestSetConfigWritesLuaTypes 覆盖保存配置时的类型丢失缺陷：
+// 数字/布尔必须以 Lua 数字/布尔写入，不能写成带引号的字符串。
+func TestSetConfigWritesLuaTypes(t *testing.T) {
+	root := t.TempDir()
+	clusterDir := filepath.Join(root, "cluster")
+	m := NewManager(clusterDir, filepath.Join(root, "game"), "", []string{"Master", "Caves"})
+
+	id := "workshop-1530801499"
+	if err := m.SetConfig(id, "HungerCost", float64(0)); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.SetConfig(id, "CountdownEnable", false); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.SetConfig(id, "Ownership", true); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, shard := range []string{"Master", "Caves"} {
+		p := filepath.Join(clusterDir, shard, "modoverrides.lua")
+		data, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatalf("读取 %s 失败: %v", p, err)
+		}
+		content := string(data)
+		for _, want := range []string{"HungerCost = 0", "CountdownEnable = false", "Ownership = true"} {
+			if !strings.Contains(content, want) {
+				t.Errorf("%s 缺少 %q：\n%s", shard, want, content)
+			}
+		}
+		for _, bad := range []string{`HungerCost = "0"`, `CountdownEnable = "false"`, `Ownership = "true"`} {
+			if strings.Contains(content, bad) {
+				t.Errorf("%s 仍写入字符串字面量 %q：\n%s", shard, bad, content)
+			}
+		}
+	}
+
+	back := ParseOverrides(mustReadFile(t, filepath.Join(clusterDir, "Master", "modoverrides.lua")))
+	if back.Config[id]["HungerCost"] != float64(0) ||
+		back.Config[id]["CountdownEnable"] != false ||
+		back.Config[id]["Ownership"] != true {
+		t.Errorf("回读类型错误: %#v", back.Config[id])
+	}
+}
+
+func mustReadFile(t *testing.T, p string) string {
+	t.Helper()
+	data, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(data)
 }
 
 // TestParseConfigOptionScalarTypes 覆盖数字/布尔/上下限的解析。
@@ -219,6 +301,16 @@ func TestExtractModInfoName(t *testing.T) {
 			desc: "没有 name 字段时返回空串（由调用方退回 ID）",
 			text: "author = \"x\"\nversion = \"1.0\"",
 			want: "",
+		},
+		{
+			desc: "十进制字节转义的中文名（灵界 mod）",
+			text: "name=\"\\231\\129\\181\\231\\149\\140\"description=\"...\"",
+			want: "灵界",
+		},
+		{
+			desc: "名字写在表字段里，再通过多赋值赋给全局 name（灵界人物）",
+			text: "local K=locale==\"zh\"local N=K and{name=\"\\231\\129\\181\\231\\149\\140\\228\\186\\186\\231\\137\\169\\194\\183\\232\\144\\167\\231\\129\\171\\231\\129\\171\",description=\"d\"}or{name=\"Spirit Realm: Xiao Huohuo\",description=\"d\"}name,description,author=N.name,N.description,N.author version=\"0.2.3\"",
+			want: "灵界人物·萧火火",
 		},
 	}
 
@@ -358,5 +450,144 @@ func TestEnsureOverridesFillsNewShard(t *testing.T) {
 	keep, _ := os.ReadFile(filepath.Join(clusterDir, "Caves", "modoverrides.lua"))
 	if string(keep) != "return {\n}" {
 		t.Errorf("已有分片被覆盖了: %q", string(keep))
+	}
+}
+
+// TestUnescapeLuaStringDecimal 覆盖 Lua 的 \ddd 十进制字节转义：
+// 中文 mod 常把 UTF-8 字符串整体写成 \231\129\181 形式。
+func TestUnescapeLuaStringDecimal(t *testing.T) {
+	if got := unescapeLuaString(`\231\129\181\231\149\140`); got != "灵界" {
+		t.Errorf("十进制转义 = %q, 期望 灵界", got)
+	}
+	if got := unescapeLuaString(`a\nb\x41`); got != "a\nbA" {
+		t.Errorf("混合转义 = %q", got)
+	}
+}
+
+// TestConfigSchemaHelperBuilder 覆盖用 helper 函数生成配置项的 modinfo
+// （灵界 mod 的 N(...) / t() 写法）：需要结合函数定义还原参数与默认值。
+func TestConfigSchemaHelperBuilder(t *testing.T) {
+	root := t.TempDir()
+	ugcDir := filepath.Join(root, "ugc")
+	dir := filepath.Join(ugcDir, "content", "322330", "3803837945")
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	modinfo := `local k=locale=="\122\104"or locale=="\122\104\116"
+local function f(f,X)return k and f or X end
+local function N(k,X,D,C,N)if X then return{name=k,label=D or"",hover=C or"";options=N or{{description=f("开启","On"),data=true},{description=f("关闭","Off"),data=false}},default=X}end end
+local function t(k)return{name="Title",label=k or"";options={{description="",data=""}},default=""}end configuration_options={N("language","zh",f("选择语言","Language"),f("界面语言设置","Interface language"),{{description="中文",data="zh"};{description="English";data="en"}});N("box_highlight",true,f("附近箱子高亮","Nearby Chest Highlight"),f("说明","Hover"));N("disabled_opt",false,f("关闭项","Off"),"")}`
+	if err := os.WriteFile(filepath.Join(dir, "modinfo.lua"), []byte(modinfo), 0644); err != nil {
+		t.Fatal(err)
+	}
+	m := NewManager("", "", ugcDir, nil)
+	schema, err := m.ConfigSchema("workshop-3803837945")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(schema) != 2 {
+		t.Fatalf("配置项数量 = %d (%+v), 期望 2（default=false 的项应跳过）", len(schema), schema)
+	}
+	lang := schema[0]
+	if lang.Name != "language" || lang.Label != "选择语言" || lang.Default != "zh" || lang.Description != "界面语言设置" {
+		t.Errorf("language 解析错误: %+v", lang)
+	}
+	if len(lang.Options) != 2 || lang.Options[0] != "zh" || lang.Options[1] != "en" {
+		t.Errorf("language options = %#v", lang.Options)
+	}
+	box := schema[1]
+	if box.Name != "box_highlight" || box.Label != "附近箱子高亮" || box.Default != "true" || box.Description != "说明" {
+		t.Errorf("box_highlight 解析错误: %+v", box)
+	}
+	if len(box.Options) != 2 || box.Options[0] != true || box.Options[1] != false {
+		t.Errorf("box_highlight options = %#v", box.Options)
+	}
+}
+
+// TestConfigSchemaTableTernary 覆盖 `L and {英文表} or {中文表}` 的配置项写法：
+// 面板应按中文环境取中文表。
+func TestConfigSchemaTableTernary(t *testing.T) {
+	root := t.TempDir()
+	ugcDir := filepath.Join(root, "ugc")
+	dir := filepath.Join(ugcDir, "content", "322330", "1991746508")
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	modinfo := `configuration_options =
+{
+    L and {
+        name = "Language",
+        label = "Language",
+        options = { {description = "English", data = "ENGLISH"} },
+        default = 'A',
+    } or {
+        name = "Language",
+        label = "语言",
+        options = { {description = "中文", data = "CHINESE"} },
+        default = 'A',
+    },
+}`
+	if err := os.WriteFile(filepath.Join(dir, "modinfo.lua"), []byte(modinfo), 0644); err != nil {
+		t.Fatal(err)
+	}
+	m := NewManager("", "", ugcDir, nil)
+	schema, err := m.ConfigSchema("workshop-1991746508")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(schema) != 1 || schema[0].Name != "Language" || schema[0].Label != "语言" {
+		t.Fatalf("schema = %+v", schema)
+	}
+}
+
+// TestModInfoLocalTableNameAndLabels 覆盖用本地翻译表定义名字/配置项文案的 modinfo：
+//
+//	local text = chinese and { MOD_NAME = "咒终对决拓展", ... } or { MOD_NAME = "...", ... }
+//	name = text.MOD_NAME
+//	{ name = "UD_LANGUAGE", label = text.LANGUAGE_LABEL, hover = text.LANGUAGE_HOVER }
+func TestModInfoLocalTableNameAndLabels(t *testing.T) {
+	root := t.TempDir()
+	ugcDir := filepath.Join(root, "ugc")
+	dir := filepath.Join(ugcDir, "content", "322330", "3825229017")
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	modinfo := `local chinese = locale == "zh" or locale == "zht"
+local text = chinese and {
+    MOD_NAME = "咒终对决拓展",
+    LANGUAGE_LABEL = "显示语言",
+    LANGUAGE_HOVER = "自动跟随每位玩家的游戏语言",
+    AUTO = "自动（跟随游戏）",
+} or {
+    MOD_NAME = "Cursed Confrontation Expansion",
+    LANGUAGE_LABEL = "Display language",
+    LANGUAGE_HOVER = "Follow each player's game language",
+    AUTO = "Auto",
+}
+name = text.MOD_NAME
+description = text.MOD_DESCRIPTION
+configuration_options =
+{
+    {
+        name = "UD_LANGUAGE",
+        label = text.LANGUAGE_LABEL,
+        hover = text.LANGUAGE_HOVER,
+        options = { { description = text.AUTO, data = "auto" } },
+        default = "auto",
+    },
+}`
+	if err := os.WriteFile(filepath.Join(dir, "modinfo.lua"), []byte(modinfo), 0644); err != nil {
+		t.Fatal(err)
+	}
+	m := NewManager("", "", ugcDir, nil)
+	if name, _ := m.ModInfo("workshop-3825229017"); name != "咒终对决拓展" {
+		t.Errorf("name = %q", name)
+	}
+	schema, err := m.ConfigSchema("workshop-3825229017")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(schema) != 1 || schema[0].Label != "显示语言" || schema[0].Description != "自动跟随每位玩家的游戏语言" {
+		t.Fatalf("schema = %+v", schema)
 	}
 }
